@@ -7,7 +7,7 @@ name: Source link check
 
 on:
   schedule:
-    - cron: "30 3 * * 1" # Mondays 03:30 UTC, after validate.yml's url-health run
+    - cron: "30 3 * * 1" # Mondays 03:30 UTC
   workflow_dispatch:
 
 permissions:

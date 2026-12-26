@@ -54,3 +54,25 @@ assert redirect_kind("https://www.hdfcbank.com", "https://www.hdfc.bank.in/") ==
 assert classify(200, "https://www.federal.bank.in/visa-celesta-credit-card",
                 "https://validate.perfdrive.com/?ssa=x&ssc=https%3A%2F%2Fwww.federal.bank.in")["status"] == "blocked"
 print("OK: redirect-kind tests passed")
+
+# a host that never answers is skipped after DEAD_HOST_AFTER failures
+import check_links as cl
+
+calls = []
+cl._fetch = lambda url, method, timeout: (calls.append(url), (None, None, "", "TimeoutError"))[1]
+throttle = cl.HostThrottle(2, 0)
+dead = [f"https://dead.example/{i}" for i in range(10)]
+got = [cl.check_url(u, throttle, 1) for u in dead]
+assert all(r["status"] == "network-error" for r in got)
+assert len(set(calls)) == cl.DEAD_HOST_AFTER
+assert got[-1]["method"] == "skipped"
+# one answer is enough to keep checking a flaky host
+throttle.record("flaky.example", "ok")
+for _ in range(5):
+    throttle.record("flaky.example", "network-error")
+assert not throttle.is_dead("flaky.example")
+# every URL survives the reorder, and hosts alternate
+mixed = ["https://a.example/1", "https://a.example/2", "https://b.example/1"]
+assert cl.interleave_hosts(mixed) == ["https://a.example/1", "https://b.example/1", "https://a.example/2"]
+assert cl.interleave_hosts([]) == []
+print("OK: dead-host tests passed")

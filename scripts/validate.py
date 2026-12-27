@@ -96,7 +96,7 @@ def _normalize(value):
 
 def load_yaml(path: Path):
     with path.open("r", encoding="utf-8") as f:
-        return _normalize(yaml.safe_load(f))
+        return _normalize(yaml.load(f, getattr(yaml, "CSafeLoader", yaml.SafeLoader)))
 
 
 def load_schema(name: str) -> dict:
@@ -284,7 +284,7 @@ def _load_category_rules():
     import re as _re
     if not CATEGORY_RULES_PATH.exists():
         return [], None
-    raw = yaml.safe_load(CATEGORY_RULES_PATH.read_text(encoding="utf-8"))
+    raw = yaml.load(CATEGORY_RULES_PATH.read_text(encoding="utf-8"), getattr(yaml, "CSafeLoader", yaml.SafeLoader))
     rules = [(_re.compile(r["match"]), list(r["buckets"])) for r in raw.get("rules", [])]
     untaggable = _re.compile(raw.get("untaggable", r"$^"), _re.IGNORECASE)
     return rules, untaggable

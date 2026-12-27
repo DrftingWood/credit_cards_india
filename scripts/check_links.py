@@ -7,10 +7,10 @@ checks each one: HEAD first, GET fallback. Requests are polite: a small worker
 pool, at most --per-host requests in flight per host, a minimum gap between
 requests to the same host, a browser User-Agent, and a timeout.
 
-A host that has only ever answered with network errors, DEAD_HOST_AFTER times,
-is treated as unreachable from this machine: its remaining URLs are reported as
-network-error without being fetched. URLs are queued round-robin across hosts so
-one slow host does not occupy every worker.
+A host whose first DEAD_HOST_AFTER URLs all end in network errors, with no HTTP
+status from any attempt, is treated as unreachable from this machine: its
+remaining URLs are reported as network-error without being fetched. URLs are
+queued round-robin across hosts so one slow host does not occupy every worker.
 
 Each URL lands in exactly one class:
 
@@ -217,12 +217,15 @@ class HostThrottle:
         self._failed: dict[str, int] = defaultdict(int)
         self._answered: set[str] = set()
 
-    def record(self, host: str, status: str) -> None:
-        with self._lock:
-            if status == "network-error":
-                self._failed[host] += 1
-            else:
+    def record_attempt(self, host: str, code: int | None) -> None:
+        """Any HTTP status proves the host answers, whatever its URL ends up classed as."""
+        if code is not None:
+            with self._lock:
                 self._answered.add(host)
+
+    def record_failed_url(self, host: str) -> None:
+        with self._lock:
+            self._failed[host] += 1
 
     def is_dead(self, host: str) -> bool:
         with self._lock:
@@ -299,26 +302,29 @@ def check_url(url: str, throttle: HostThrottle, timeout: float, use_curl: bool =
                     "error": f"skipped: {host} failed {DEAD_HOST_AFTER} times and never answered",
                     "status": "network-error", "redirect_kind": None}
         code, final, body, error = _fetch(url, "HEAD", timeout)
+        throttle.record_attempt(host, code)
     method = "HEAD"
     # Many bank CDNs reject or mis-answer HEAD; anything short of a clean 2xx
     # gets a GET before we believe it.
     if error is not None or code is None or not (200 <= code < 300):
         with throttle(host):
             code, final, body, error = _fetch(url, "GET", timeout)
+            throttle.record_attempt(host, code)
         method = "GET"
     result = classify(code, url, final, body, error)
     if use_curl and result["status"] in {"blocked", "network-error"}:
         first = f"{method} " + (f"HTTP {code}" if code else str(error))
         with throttle(host):
             c_code, c_final, c_body, c_error = _fetch_curl(url, timeout)
+            throttle.record_attempt(host, c_code)
         c_result = classify(c_code, url, c_final, c_body, c_error)
         if c_result["status"] not in {"blocked", "network-error"}:
-            throttle.record(host, c_result["status"])
             return {"url": url, "host": host, "code": c_code, "final_url": c_final, "method": "curl",
                     "error": None, "python_result": first, **c_result}
         if c_error is None:  # curl reached the server; its answer is the better evidence
             code, final, error, result, method = c_code, c_final, None, c_result, "curl"
-    throttle.record(host, result["status"])
+    if result["status"] == "network-error":
+        throttle.record_failed_url(host)
     return {"url": url, "host": host, "code": code, "final_url": final, "method": method,
             "error": error, **result}
 

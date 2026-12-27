@@ -7,6 +7,11 @@ checks each one: HEAD first, GET fallback. Requests are polite: a small worker
 pool, at most --per-host requests in flight per host, a minimum gap between
 requests to the same host, a browser User-Agent, and a timeout.
 
+A host whose first DEAD_HOST_AFTER URLs all end in network errors, with no HTTP
+status from any attempt, is treated as unreachable from this machine: its
+remaining URLs are reported as network-error without being fetched. URLs are
+queued round-robin across hosts so one slow host does not occupy every worker.
+
 Each URL lands in exactly one class:
 
   ok             2xx at the cited URL
@@ -89,6 +94,7 @@ CHALLENGE_MARKERS = (
     "pardon our interruption",
 )
 SNIFF_BYTES = 65536
+DEAD_HOST_AFTER = 3
 CLASSES = ("ok", "redirect", "not-found", "blocked", "client-error", "server-error", "network-error")
 
 
@@ -208,6 +214,22 @@ class HostThrottle:
         self._sems: dict[str, threading.Semaphore] = {}
         self._last: dict[str, float] = defaultdict(float)
         self._lock = threading.Lock()
+        self._failed: dict[str, int] = defaultdict(int)
+        self._answered: set[str] = set()
+
+    def record_attempt(self, host: str, code: int | None) -> None:
+        """Any HTTP status proves the host answers, whatever its URL ends up classed as."""
+        if code is not None:
+            with self._lock:
+                self._answered.add(host)
+
+    def record_failed_url(self, host: str) -> None:
+        with self._lock:
+            self._failed[host] += 1
+
+    def is_dead(self, host: str) -> bool:
+        with self._lock:
+            return host not in self._answered and self._failed.get(host, 0) >= DEAD_HOST_AFTER
 
     def __call__(self, host: str):
         with self._lock:
@@ -274,27 +296,46 @@ def _fetch_curl(url: str, timeout: float):
 def check_url(url: str, throttle: HostThrottle, timeout: float, use_curl: bool = False) -> dict:
     host = (urlparse(url).hostname or "").lower()
     with throttle(host):
+        # checked inside the slot: queued URLs see the failures that ran before them
+        if throttle.is_dead(host):
+            return {"url": url, "host": host, "code": None, "final_url": None, "method": "skipped",
+                    "error": f"skipped: {host} failed {DEAD_HOST_AFTER} times and never answered",
+                    "status": "network-error", "redirect_kind": None}
         code, final, body, error = _fetch(url, "HEAD", timeout)
+        throttle.record_attempt(host, code)
     method = "HEAD"
     # Many bank CDNs reject or mis-answer HEAD; anything short of a clean 2xx
     # gets a GET before we believe it.
     if error is not None or code is None or not (200 <= code < 300):
         with throttle(host):
             code, final, body, error = _fetch(url, "GET", timeout)
+            throttle.record_attempt(host, code)
         method = "GET"
     result = classify(code, url, final, body, error)
     if use_curl and result["status"] in {"blocked", "network-error"}:
         first = f"{method} " + (f"HTTP {code}" if code else str(error))
         with throttle(host):
             c_code, c_final, c_body, c_error = _fetch_curl(url, timeout)
+            throttle.record_attempt(host, c_code)
         c_result = classify(c_code, url, c_final, c_body, c_error)
         if c_result["status"] not in {"blocked", "network-error"}:
             return {"url": url, "host": host, "code": c_code, "final_url": c_final, "method": "curl",
                     "error": None, "python_result": first, **c_result}
         if c_error is None:  # curl reached the server; its answer is the better evidence
             code, final, error, result, method = c_code, c_final, None, c_result, "curl"
+    if result["status"] == "network-error":
+        throttle.record_failed_url(host)
     return {"url": url, "host": host, "code": code, "final_url": final, "method": method,
             "error": error, **result}
+
+
+def interleave_hosts(urls: list[str]) -> list[str]:
+    """Reorder so consecutive URLs hit different hosts where possible."""
+    queues: dict = defaultdict(list)
+    for u in urls:
+        queues[(urlparse(u).hostname or "").lower()].append(u)
+    rounds = max(map(len, queues.values()), default=0)
+    return [q[i] for i in range(rounds) for q in queues.values() if i < len(q)]
 
 
 # ---------------------------------------------------------------- reporting
@@ -382,7 +423,7 @@ def main(argv=None) -> int:
           f"{args.timeout:.0f}s timeout, curl re-check {'on' if use_curl else 'off'})...", flush=True)
     results = []
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
-        futures = {pool.submit(check_url, u, throttle, args.timeout, use_curl): u for u in todo}
+        futures = {pool.submit(check_url, u, throttle, args.timeout, use_curl): u for u in interleave_hosts(todo)}
         for i, fut in enumerate(as_completed(futures), 1):
             results.append(fut.result())
             if i % 50 == 0:

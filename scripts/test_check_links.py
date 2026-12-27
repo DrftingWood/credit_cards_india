@@ -54,3 +54,67 @@ assert redirect_kind("https://www.hdfcbank.com", "https://www.hdfc.bank.in/") ==
 assert classify(200, "https://www.federal.bank.in/visa-celesta-credit-card",
                 "https://validate.perfdrive.com/?ssa=x&ssc=https%3A%2F%2Fwww.federal.bank.in")["status"] == "blocked"
 print("OK: redirect-kind tests passed")
+
+# a host that never answers is skipped after DEAD_HOST_AFTER failures
+import check_links as cl
+
+calls = []
+cl._fetch = lambda url, method, timeout: (calls.append(url), (None, None, "", "TimeoutError"))[1]
+throttle = cl.HostThrottle(2, 0)
+dead = [f"https://dead.example/{i}" for i in range(10)]
+got = [cl.check_url(u, throttle, 1) for u in dead]
+assert all(r["status"] == "network-error" for r in got)
+assert len(set(calls)) == cl.DEAD_HOST_AFTER
+assert got[-1]["method"] == "skipped"
+# one answer is enough to keep checking a flaky host
+throttle.record_attempt("flaky.example", 200)
+for _ in range(5):
+    throttle.record_failed_url("flaky.example")
+assert not throttle.is_dead("flaky.example")
+# every URL survives the reorder, and hosts alternate
+mixed = ["https://a.example/1", "https://a.example/2", "https://b.example/1"]
+assert cl.interleave_hosts(mixed) == ["https://a.example/1", "https://b.example/1", "https://a.example/2"]
+assert cl.interleave_hosts([]) == []
+
+TIMED_OUT = (None, None, "", "TimeoutError")
+
+
+def fake_fetch(url, method, timeout):
+    """/gone is a 404; /slow-<code> answers HEAD with <code>, then GET times out; the rest time out."""
+    if url.endswith("/gone"):
+        return 404, url, "", None
+    if "/slow-" in url and method == "HEAD":
+        return int(url.rsplit("-", 1)[1]), url, "", None
+    return TIMED_OUT
+
+
+# an HTTP answer to HEAD counts even when the GET and curl retries then time out
+cl._fetch = fake_fetch
+cl._fetch_curl = lambda url, timeout: TIMED_OUT
+for code in (405, 403):
+    for use_curl in (False, True):
+        throttle = cl.HostThrottle(2, 0)
+        slow = [cl.check_url(f"https://slow.example/{i}/slow-{code}", throttle, 1, use_curl) for i in range(4)]
+        assert [r["status"] for r in slow] == ["network-error"] * 4
+        assert cl.check_url("https://slow.example/gone", throttle, 1, use_curl)["status"] == "not-found"
+
+# a curl retry that gets through counts too, whether curl's answer is a page or a bot wall
+for code, status in ((200, "ok"), (403, "blocked")):
+    throttle = cl.HostThrottle(2, 0)
+    cl._fetch_curl = lambda url, timeout: (code, url, "", None)
+    assert cl.check_url("https://curl.example/0", throttle, 1, True)["status"] == status
+    cl._fetch_curl = lambda url, timeout: TIMED_OUT
+    later = [cl.check_url(f"https://curl.example/{i}", throttle, 1, True) for i in range(1, 6)]
+    assert "skipped" not in {r["method"] for r in later}
+
+# main() queues round-robin across hosts, and a skipped host does not fail the weekly job
+import tempfile
+
+order = []
+cl._fetch = lambda url, method, timeout: (order.append(url), TIMED_OUT)[1]
+cl.collect_dataset_urls = lambda: {u: [{"ref": "source.url", "kind": "source", "file": "x.yaml"}] for u in mixed + dead}
+with tempfile.TemporaryDirectory() as tmp:
+    argv = ["--out-dir", tmp, "--workers", "1", "--host-gap", "0", "--no-curl", "--fail-on", "not-found"]
+    assert cl.main(argv) == 0
+assert list(dict.fromkeys(order)) == cl.interleave_hosts(sorted(mixed + dead[: cl.DEAD_HOST_AFTER]))
+print("OK: dead-host tests passed")
